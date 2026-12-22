@@ -1,8 +1,6 @@
 /* Interval Chime: plain JS, no dependencies, no tracking.
-   Two alternating intervals (work, rest), or a pasted workout.
-   A chime marks the end of each interval. A pasted plan is a sequence of
-   steps: chime and speak at each step, and a chime each minute inside a
-   long step. A triple chime marks the end of the session. */
+   Two independent dials set total time and work length. Rest is fixed.
+   A chime marks every work/rest transition and the finish. */
 (function () {
   'use strict';
 
@@ -14,8 +12,16 @@
   var WHEEL_MAX = 60 * 60;
   var ABS_MAX = 600 * 60;
   var LOOKAHEAD_MS = 10 * 60 * 1000;
-  var STORE_KEY = 'intervalChime.v2';
+  var STORE_KEY = 'intervalChime.v3';
+  var PROGRESS_KEY = 'intervalChime.circuitProgress.v1';
+  var CIRCUIT_KEY = 'intervalChime.circuit.v1';
+  var CIRCUIT_REST_S = TEST ? 3 : 30;
+  var CIRCUIT_SINCE = '2026-12-22';
+  var circuitMinutes = 15;
+  var circuitTotalSec = 15 * 60;
   var MIN_INTERVAL_S = TEST ? 1 : 5;
+  var PUSH_QUOTES = ['Go go go!', "Let's get it!", 'Push through!', 'Stay hard!'];
+  var REST_CUE = 'Breathe and reset';
 
   var INTERVALS = [
     { v: '30', s: 30, label: '30<small>sec</small>' },
@@ -89,10 +95,10 @@
         out[k] = (s && Object.prototype.hasOwnProperty.call(s, k)) ? s[k] : DEFAULTS[k];
       }
     }
-    out.work = clampInt(out.work, 0, 180 * 60, DEFAULTS.work);
-    out.rest = clampInt(out.rest, 0, 180 * 60, DEFAULTS.rest);
+    out.work = clampInt(out.work, TEST ? 1 : 5, 180 * 60, DEFAULTS.work);
+    out.rest = CIRCUIT_REST_S;
     out.totalTouched = !!out.totalTouched;
-    out.open = !!out.open;
+    out.open = false;
     out.forceCustom = !!out.forceCustom;
     out.forceSessionCustom = !!out.forceSessionCustom;
     out.leadIn = !!out.leadIn;
@@ -101,18 +107,205 @@
     out.ciMin = clampInt(out.ciMin, 0, 180, DEFAULTS.ciMin);
     out.ciSec = clampInt(out.ciSec, 0, 59, DEFAULTS.ciSec);
     out.csMin = clampInt(out.csMin, 1, 600, DEFAULTS.csMin);
-    var round = out.work + out.rest;
-    if (round > 0) {
-      var target = out.totalTouched ? clampInt(out.total, round, ABS_MAX, FIFTEEN) : FIFTEEN;
-      out.total = nearestRounds(round, target);
-    } else {
-      out.total = FIFTEEN;
-    }
+    out.total = clampInt(out.total, TEST ? 1 : 60, 180 * 60, DEFAULTS.total);
+    if (!TEST) out.total = Math.max(60, Math.round(out.total / 60) * 60);
+    if (workChoices().indexOf(out.work) < 0) out.work = DEFAULTS.work;
+    if (totalChoicesList().indexOf(out.total) < 0) out.total = DEFAULTS.total;
     return out;
   }
   function save() {
     try { localStorage.setItem(STORE_KEY, JSON.stringify(settings)); } catch (e) { /* private mode */ }
   }
+  function workChoices() { return TEST ? [2, 5, 30, 60, 90, 120, 180, 240, 300] : [30, 60, 90, 120, 180, 240, 300]; }
+  function totalChoicesList() {
+    var vals = [], m;
+    if (TEST) vals.push(8, 10, 15, 20, 30);
+    for (m = 1; m <= 60; m++) vals.push(m * 60);
+    return vals;
+  }
+  function circuitWorkChoices() { return workChoices(); }
+  function circuitWorkSec() {
+    var choices = circuitWorkChoices();
+    return choices.indexOf(settings.work) >= 0 ? settings.work : DEFAULTS.work;
+  }
+  function fmtTotalDial(sec) {
+    sec = Math.max(0, Math.round(sec));
+    if (sec < 60) return fmt(sec);
+    if (sec % 60 === 0) return (sec / 60) + ' min';
+    return fmtWheel(sec);
+  }
+  function fmtWorkDial(sec) { return fmtWheel(sec); }
+  function loadCircuitChoice() {
+    var raw = {};
+    try { raw = JSON.parse(localStorage.getItem(CIRCUIT_KEY) || '{}') || {}; } catch (e) { raw = {}; }
+    var mins = clampInt(raw.minutes, 1, 180, 20);
+    circuitMinutes = mins;
+    circuitTotalSec = TEST && raw.totalSec > 0 ? clampInt(raw.totalSec, 1, 180 * 60, mins * 60) : mins * 60;
+  }
+  function saveCircuitChoice() {
+    try { localStorage.setItem(CIRCUIT_KEY, JSON.stringify({ minutes: circuitMinutes, totalSec: circuitTotalSec })); } catch (e) { /* private mode */ }
+  }
+  function loadProgress() {
+    var raw = [];
+    try { raw = JSON.parse(localStorage.getItem(PROGRESS_KEY) || '[]') || []; } catch (e) { raw = []; }
+    if (!Array.isArray(raw)) return [];
+    return raw.filter(function (row) {
+      return row && (row.workSec === 60 || row.workSec === 120 || (TEST && (row.workSec === 2 || row.workSec === 5)))
+        && row.rounds >= 1 && row.totalMin >= 1 && typeof row.date === 'string' && row.date >= CIRCUIT_SINCE;
+    }).slice(-40);
+  }
+  function saveProgress(rows) {
+    try { localStorage.setItem(PROGRESS_KEY, JSON.stringify(rows.slice(-40))); } catch (e) { /* private mode */ }
+  }
+  function sessionsFor(workSec) {
+    return loadProgress().filter(function (row) { return row.workSec === workSec; });
+  }
+  function bestRounds(workSec) {
+    var rows = sessionsFor(workSec), best = 0;
+    for (var i = 0; i < rows.length; i++) if (rows[i].rounds > best) best = rows[i].rounds;
+    return best;
+  }
+  function progressionLine(workSec) {
+    var rows = loadProgress();
+    if (!rows.length) return 'No circuit yet. Target: finish ' + circuitMinutes + ' min.';
+    var last = rows[rows.length - 1];
+    var line = 'Last ' + last.rounds + ' rounds · ' + last.totalMin + ' min';
+    if (last.completed && last.workSec === 60 && last.totalMin >= 20) return line + ' · Ready for 2 min';
+    if (last.completed) return line + ' · Target ' + (last.totalMin + 5) + ' min';
+    return line + ' · Target: finish ' + last.totalMin + ' min';
+  }
+  // Full work+rest cycles first. Leftover seconds become one final work
+  // interval of exactly that length, so the session ends on the chosen total
+  // and never runs past it. A leftover shorter than the work interval is a
+  // short final work; a leftover longer than work (but shorter than a full
+  // cycle) extends that final work.
+  function buildCircuitSteps(workSec, restSec, totalSec) {
+    var steps = [];
+    var left = totalSec;
+    if (!(workSec > 0) || !(restSec > 0) || !(totalSec > 0)) return steps;
+    while (left >= workSec + restSec) {
+      steps.push({ kind: 'work', seconds: workSec });
+      steps.push({ kind: 'rest', seconds: restSec });
+      left -= workSec + restSec;
+    }
+    if (left > 0) steps.push({ kind: 'work', seconds: left });
+    var n = steps.length;
+    for (var i = 0; i < n; i++) {
+      var label = steps[i].kind === 'rest' ? 'REST · RECUPERATE' : 'PUSH';
+      steps[i].block = label;
+      steps[i].name = label + ', interval ' + (i + 1) + ' of ' + n;
+      steps[i].cue = steps[i].kind === 'rest' ? REST_CUE : PUSH_QUOTES[0];
+      steps[i].speak = steps[i].kind === 'rest' ? 'Rest' : 'Push';
+    }
+    return steps;
+  }
+  function circuitPlan(workSec, totalSec) {
+    var steps = buildCircuitSteps(workSec, CIRCUIT_REST_S, totalSec);
+    var sum = 0;
+    for (var i = 0; i < steps.length; i++) sum += steps[i].seconds;
+    return { steps: steps, totalSeconds: sum, intervals: steps.length };
+  }
+  function completedCircuitRounds(el) {
+    var steps = run.steps || [];
+    var t = 0, rounds = 0;
+    for (var i = 0; i < steps.length; i++) {
+      var end = t + steps[i].seconds * 1000;
+      if (steps[i].kind !== 'rest' && el + 1 >= end) rounds++;
+      t = end;
+    }
+    return rounds;
+  }
+  function logCircuitSession(done) {
+    if (!run.circuit || run.circuitLogged || run.mode !== 'workout') return;
+    var el = done ? run.totalMs : elapsedMs();
+    var rounds = completedCircuitRounds(el);
+    if (rounds < 1) return;
+    var workSec = circuitWorkSec();
+    var totalMin = Math.max(1, Math.round(run.totalMs / 60000));
+    var workTime = 0, t = 0;
+    for (var i = 0; i < run.steps.length; i++) {
+      var end = t + run.steps[i].seconds * 1000;
+      if (run.steps[i].kind !== 'rest') {
+        var doneMs = Math.max(0, Math.min(el, end) - t);
+        workTime += doneMs / 1000;
+      }
+      t = end;
+    }
+    var rows = loadProgress();
+    rows.push({
+      date: new Date().toISOString().slice(0, 10),
+      workSec: workSec,
+      totalMin: totalMin,
+      rounds: rounds,
+      workTimeSec: Math.round(workTime),
+      completed: !!done
+    });
+    saveProgress(rows);
+    run.circuitLogged = true;
+    log({ type: 'circuit-log', workSec: workSec, totalMin: totalMin, rounds: rounds, completed: !!done });
+  }
+  function renderCircuit() {
+    var work = circuitWorkSec();
+    var buttons = document.querySelectorAll('#circuit-choice [data-circuit]');
+    for (var i = 0; i < buttons.length; i++) {
+      buttons[i].setAttribute('aria-pressed', Number(buttons[i].getAttribute('data-circuit')) === work ? 'true' : 'false');
+    }
+    var restEl = $('circuit-rest');
+    if (restEl) restEl.textContent = 'Rest ' + fmt(CIRCUIT_REST_S);
+    var minsEl = $('circuit-mins');
+    if (minsEl) minsEl.textContent = (TEST && circuitTotalSec !== circuitMinutes * 60) ? (fmt(circuitTotalSec) + ' test') : (circuitMinutes + ' min');
+    var presets = document.querySelectorAll('#circuit-presets [data-min]');
+    for (var p = 0; p < presets.length; p++) {
+      presets[p].setAttribute('aria-pressed', Number(presets[p].getAttribute('data-min')) === circuitMinutes && circuitTotalSec === circuitMinutes * 60 ? 'true' : 'false');
+    }
+    var plan = circuitPlan(work, circuitTotalSec);
+    var planEl = $('circuit-plan');
+    if (planEl) planEl.textContent = fmt(plan.totalSeconds) + ' · ' + plan.intervals + (plan.intervals === 1 ? ' interval' : ' intervals');
+    var prog = $('circuit-progress');
+    if (prog) prog.textContent = progressionLine(work);
+  }
+  function setCircuitMinutes(mins) {
+    circuitMinutes = clampInt(mins, 1, 180, 20);
+    circuitTotalSec = circuitMinutes * 60;
+    saveCircuitChoice();
+    renderCircuit();
+  }
+  function startCircuit() {
+    settings.rest = CIRCUIT_REST_S;
+    circuitMinutes = Math.max(1, Math.round(settings.total / 60));
+    circuitTotalSec = settings.total;
+    var plan = circuitPlan(circuitWorkSec(), settings.total);
+    if (!plan.steps.length || plan.totalSeconds !== settings.total) return;
+    if (run.state === 'running' || run.state === 'paused') return;
+    unlockAudioFromGesture();
+    run.circuit = true;
+    run.circuitLogged = false;
+    run.mode = 'workout';
+    run.steps = plan.steps;
+    run.workMs = plan.steps[0].seconds * 1000;
+    run.restMs = CIRCUIT_REST_S * 1000;
+    run.totalMs = plan.totalSeconds * 1000;
+    run.leadIn = !!settings.leadIn;
+    run.announcedStep = 0;
+    buildWorkoutCues();
+    run.firedIdx = 0;
+    run.schedIdx = 0;
+    run.pausedElapsed = 0;
+    run.startPerf = now() + 60;
+    run.lastTickPerf = now();
+    run.lastTickWall = Date.now();
+    run.state = 'running';
+    cancelSounds(false);
+    if (ctx) playChime(ctx.currentTime + 0.03);
+    speak(plan.steps[0].speak);
+    scheduleAhead();
+    log({ type: 'start-circuit', steps: plan.steps.length, totalMs: run.totalMs, workSec: circuitWorkSec(), restSec: CIRCUIT_REST_S });
+    showRun();
+    requestWakeLock();
+    updateMediaSession();
+    loop();
+  }
+
   function retargetTotal() {
     if (settings.open) return;
     var round = settings.work + settings.rest;
@@ -1262,6 +1455,7 @@
   }
   function stopSession() {
     if (run.state === 'idle') return;
+    logCircuitSession(false);
     log({ type: 'stop', elapsed: Math.round(elapsedMs()) });
     run.state = 'idle';
     run.mode = 'intervals';
@@ -1274,6 +1468,7 @@
   }
   function finishSession() {
     var workout = run.mode === 'workout';
+    logCircuitSession(true);
     run.pausedElapsed = run.totalMs;
     run.state = 'done';
     log({ type: 'end', elapsed: Math.round(run.totalMs) });
@@ -1545,13 +1740,13 @@
     }
     return best;
   }
-  function layoutColumn(col, values, selectedSec) {
-    var sig = values.join(',');
+  function layoutColumn(col, values, selectedSec, formatFn) {
+    var sig = values.join(',') + '|' + (formatFn ? formatFn(values[0] || 0) : '');
     if (col._sig !== sig) {
       col._sig = sig;
       var html = '<div class="w-pad"></div>';
       for (var i = 0; i < values.length; i++) {
-        html += '<div class="w-item" role="option" data-sec="' + values[i] + '">' + fmtWheel(values[i]) + '</div>';
+        html += '<div class="w-item" role="option" data-sec="' + values[i] + '">' + (formatFn ? formatFn(values[i]) : fmtWheel(values[i])) + '</div>';
       }
       html += '<div class="w-pad"></div>';
       col._prog = (col._prog || 0) + 1;
@@ -1604,7 +1799,6 @@
   }
   function commitColumn(col, sec) {
     if (col.dataset.col === 'work') setWork(sec, { wheel: true });
-    else if (col.dataset.col === 'rest') setRest(sec);
     else setTotal(sec, { touched: true });
   }
   function stepColumn(col, dir) {
@@ -1623,10 +1817,6 @@
       col._mom = (col._mom || 0) + 1;
       if (col._raf) cancelAnimationFrame(col._raf);
       drag = { id: e.pointerId, y: e.clientY, scroll: col.scrollTop, lastY: e.clientY, lastT: now(), vel: 0, moved: false };
-      if (col === ui.totalCol && settings.open) {
-        ui.totalOpen.hidden = true;
-        col.classList.remove('is-open');
-      }
       try { col.setPointerCapture(e.pointerId); } catch (err) { /* ignore */ }
     });
     col.addEventListener('pointermove', function (e) {
@@ -1682,34 +1872,30 @@
   function setWork(sec, opts) {
     opts = opts || {};
     sec = Math.max(0, sec | 0);
-    var changed = sec !== settings.work;
+    if (workChoices().indexOf(sec) < 0) return;
     settings.work = sec;
+    settings.rest = CIRCUIT_REST_S;
     settings.ciMin = Math.floor(sec / 60);
     settings.ciSec = sec % 60;
-    if (opts.forceCustom != null) settings.forceCustom = !!opts.forceCustom;
-    else if (opts.wheel) settings.forceCustom = workPresets().indexOf(sec) < 0;
-    if (changed) retargetTotal();
     save();
     renderSetup();
   }
   function setRest(sec) {
-    sec = Math.max(0, sec | 0);
-    var changed = sec !== settings.rest;
-    settings.rest = sec;
-    if (changed) retargetTotal();
+    settings.rest = CIRCUIT_REST_S;
     save();
     renderSetup();
   }
   function setTotal(sec, opts) {
     opts = opts || {};
-    var round = Math.max(1, (settings.work | 0) + (settings.rest | 0));
-    var next = nearestRounds(round, sec | 0);
+    var next = sec | 0;
+    if (totalChoicesList().indexOf(next) < 0) return;
     settings.open = false;
     if (opts.touched !== false) settings.totalTouched = true;
     settings.total = next;
-    settings.csMin = clampInt(Math.round(next / 60), 1, 600, 15);
-    if (opts.forceSessionCustom != null) settings.forceSessionCustom = !!opts.forceSessionCustom;
-    else settings.forceSessionCustom = sessionPresets().indexOf(next) < 0;
+    settings.rest = CIRCUIT_REST_S;
+    settings.csMin = clampInt(Math.round(next / 60) || 1, 1, 600, 15);
+    circuitMinutes = settings.csMin;
+    circuitTotalSec = next;
     save();
     renderSetup();
   }
@@ -1759,48 +1945,12 @@
 
   function renderWheels() {
     if (ui.setup.hidden) return;
-    layoutColumn(ui.workCol, rangeChoices(settings.work), settings.work);
-    layoutColumn(ui.restCol, rangeChoices(settings.rest), settings.rest);
-    layoutColumn(ui.totalCol, totalChoices(), settings.total);
-    ui.totalCol.classList.toggle('is-open', !!settings.open);
-    ui.totalOpen.hidden = !settings.open;
+    layoutColumn(ui.totalCol, totalChoicesList(), settings.total, fmtTotalDial);
+    layoutColumn(ui.workCol, workChoices(), settings.work, fmtWorkDial);
   }
 
   function renderSetup() {
-    var workCustom = settings.forceCustom || workPresets().indexOf(settings.work) < 0;
-    var sessionCustom = !settings.open && (settings.forceSessionCustom || sessionPresets().indexOf(settings.total) < 0);
-    [].forEach.call(ui.intBtns.children, function (b) {
-      var pressed = b.dataset.v === 'custom' ? workCustom : (!settings.forceCustom && settings.work === Number(b.dataset.v));
-      b.setAttribute('aria-pressed', String(pressed));
-    });
-    [].forEach.call(ui.sesBtns.children, function (b) {
-      var pressed = false;
-      if (b.dataset.v === 'open') pressed = !!settings.open;
-      else if (b.dataset.v === 'custom') pressed = sessionCustom;
-      else pressed = !settings.open && !settings.forceSessionCustom && settings.total === Number(b.dataset.v);
-      b.setAttribute('aria-pressed', String(pressed));
-    });
-    ui.customInt.hidden = !workCustom;
-    ui.customSes.hidden = !sessionCustom;
-    if (document.activeElement !== ui.ciMin) ui.ciMin.value = settings.ciMin;
-    if (document.activeElement !== ui.ciSec) ui.ciSec.value = settings.ciSec;
-    if (document.activeElement !== ui.csMin) ui.csMin.value = settings.csMin;
-    ui.leadIn.checked = settings.leadIn;
-    ui.override.checked = settings.override;
-    ui.volume.value = settings.volume;
-
-    var w = settings.work, r = settings.rest, t = settings.total, round = w + r;
-    var ok = w >= MIN_INTERVAL_S && r >= MIN_INTERVAL_S && (settings.open || (round > 0 && t >= round && t % round === 0));
-    var msg;
-    if (w < MIN_INTERVAL_S || r < MIN_INTERVAL_S) msg = 'Each interval must be at least ' + MIN_INTERVAL_S + ' seconds.';
-    else if (settings.open) msg = fmtWheel(w) + ' / ' + fmtWheel(r) + ' until you stop.';
-    else {
-      var rounds = round > 0 ? Math.max(1, Math.round(t / round)) : 0;
-      msg = fmtWheel(w) + ' / ' + fmtWheel(r) + ' · ' + rounds + ' rounds · ' + fmtWheel(t);
-    }
-    ui.summary.textContent = msg;
-    ui.summary.classList.toggle('err', !ok);
-    ui.start.disabled = !ok;
+    settings.rest = CIRCUIT_REST_S;
     renderWheels();
   }
 
@@ -1854,6 +2004,7 @@
   }
   function workoutTitle(info) {
     var step = info.step;
+    if (step && /interval\s+\d+\s+of\s+\d+/i.test(step.name || '')) return step.name;
     var bits = roundBits(step);
     if (isRestStep(step)) {
       if (!bits && info.index > 0) bits = roundBits(run.steps[info.index - 1]);
@@ -1895,7 +2046,9 @@
     if (done && ui.controls) ui.controls.hidden = true;
     ui.doneControls.hidden = !done;
     if (done) {
+      if (ui.phase) setText(ui.phase, 'phase', 'DONE');
       setText(ui.interval, 'int', 'Workout complete');
+      if (ui.coach) setText(ui.coach, 'coach', 'Mission complete');
       setText(ui.label, 'lbl', run.steps.length + (run.steps.length === 1 ? ' step' : ' steps'));
       setText(ui.every, 'every', fmt(run.totalMs / 1000));
       setText(ui.count, 'cnt', 'Done');
@@ -1926,11 +2079,24 @@
     setWidth(ui.tbar, 'tb', run.totalMs > 0 ? Math.min(100, el / run.totalMs * 100) : 0);
     setText(ui.pause, 'pause', run.state === 'paused' ? 'Resume' : 'Pause');
     var nxt = run.steps[info.index + 1];
-    setText(ui.interval, 'int', workoutTitle(info));
-    setText(ui.label, 'lbl', isRestStep(step) ? 'Rest' : 'Work');
+    var restPhase = isRestStep(step);
+    var phaseLabel = restPhase ? 'REST · RECUPERATE' : 'PUSH';
+    var intervalLabel = 'Interval ' + (info.index + 1) + ' of ' + run.steps.length;
+    var coach = restPhase ? REST_CUE : pushQuote(info.index);
+    if (ui.phase) setText(ui.phase, 'phase', phaseLabel);
+    setText(ui.interval, 'int', intervalLabel);
+    if (ui.coach) setText(ui.coach, 'coach', coach);
+    setText(ui.label, 'lbl', restPhase ? 'Rest' : 'Work');
     setText(ui.every, 'every', sub);
     setNext(nextStepLine(nxt));
-    document.title = cdTxt + ' · ' + workoutTitle(info);
+    document.title = cdTxt + ' · ' + phaseLabel;
+  }
+  function pushQuote(stepIndex) {
+    var n = 0, i;
+    for (i = 0; i <= stepIndex && i < run.steps.length; i++) {
+      if (!isRestStep(run.steps[i])) n++;
+    }
+    return PUSH_QUOTES[Math.max(0, n - 1) % PUSH_QUOTES.length];
   }
   function render() {
     if (ui.run.hidden) return;
@@ -2066,60 +2232,19 @@
   }
 
   function init() {
-    ['setup', 'run', 'summary', 'flash'].forEach(function (id) { ui[id] = $(id); });
-    ui.workCol = $('col-work'); ui.restCol = $('col-rest'); ui.totalCol = $('col-total');
-    ui.totalOpen = $('total-open');
-    ui.intBtns = $('interval-buttons'); ui.sesBtns = $('session-buttons');
-    ui.customInt = $('custom-interval'); ui.customSes = $('custom-session');
-    ui.ciMin = $('ci-min'); ui.ciSec = $('ci-sec'); ui.csMin = $('cs-min');
-    ui.leadIn = $('opt-leadin'); ui.override = $('opt-override'); ui.volume = $('opt-volume');
-    ui.start = $('btn-start'); ui.test = $('btn-test');
+    ['setup', 'run', 'flash'].forEach(function (id) { ui[id] = $(id); });
+    ui.workCol = $('col-work'); ui.totalCol = $('col-total');
+    ui.start = $('btn-go');
+    ui.phase = $('r-phase'); ui.coach = $('r-coach');
     ui.interval = $('r-interval'); ui.every = $('r-every'); ui.label = $('r-label'); ui.count = $('r-count');
     ui.next = $('r-next');
     ui.ibar = $('r-ibar'); ui.tbar = $('r-tbar'); ui.tbarWrap = $('r-tbar-wrap');
     ui.elapsed = $('r-elapsed'); ui.remaining = $('r-remaining');
     ui.pause = $('btn-pause'); ui.stop = $('btn-stop'); ui.controls = ui.pause.parentNode;
     ui.doneControls = $('done-controls'); ui.wake = $('r-wake');
-    ui.workoutText = $('workout-text'); ui.workoutPreview = $('workout-preview'); ui.workoutStart = $('btn-start-workout');
-    if (TEST) $('test-badge').hidden = false;
 
-    bindWheel(ui.workCol); bindWheel(ui.restCol); bindWheel(ui.totalCol);
-    buildButtons(ui.intBtns, INTERVALS, 'interval', [{ v: 'custom', label: 'Custom', cls: 'wide' }]);
-    buildButtons(ui.sesBtns, SESSIONS, 'session', [{ v: 'custom', label: 'Custom', cls: 'wide-half' }, { v: 'open', label: 'Until I stop', cls: 'wide-two' }]);
-
-    function onWorkInputs() {
-      if (ui.ciMin.value !== '') settings.ciMin = clampInt(ui.ciMin.value, 0, 180, settings.ciMin);
-      if (ui.ciSec.value !== '') settings.ciSec = clampInt(ui.ciSec.value, 0, 59, settings.ciSec);
-      setWork(settings.ciMin * 60 + settings.ciSec, { forceCustom: true });
-    }
-    function onSessionInput() {
-      if (ui.csMin.value === '') return;
-      settings.csMin = clampInt(ui.csMin.value, 1, 600, settings.csMin);
-      setTotal(settings.csMin * 60, { touched: true, forceSessionCustom: true });
-    }
-    [ui.ciMin, ui.ciSec].forEach(function (inp) {
-      inp.addEventListener('input', onWorkInputs);
-      inp.addEventListener('blur', function () { onWorkInputs(); inp.value = inp === ui.ciMin ? settings.ciMin : settings.ciSec; });
-      inp.addEventListener('keydown', function (e) { if (e.key === 'Enter') inp.blur(); });
-    });
-    ui.csMin.addEventListener('input', onSessionInput);
-    ui.csMin.addEventListener('blur', function () { onSessionInput(); ui.csMin.value = settings.csMin; });
-    ui.csMin.addEventListener('keydown', function (e) { if (e.key === 'Enter') ui.csMin.blur(); });
-
-    ui.leadIn.addEventListener('change', function () { settings.leadIn = ui.leadIn.checked; save(); });
-    ui.override.addEventListener('change', function () { settings.override = ui.override.checked; save(); });
-    ui.volume.addEventListener('input', function () {
-      settings.volume = Number(ui.volume.value); save();
-      if (master) master.gain.setTargetAtTime(settings.volume, ctx.currentTime, 0.02);
-    });
-    ui.test.addEventListener('click', function () {
-      unlockAudioFromGesture();
-      if (!ctx) return;
-      playChime(ctx.currentTime + 0.05);
-      log({ type: 'test-chime' });
-      setTimeout(function () { if (run.state === 'idle') stopKeepAlive(); }, 3500);
-    });
-    ui.start.addEventListener('click', startSession);
+    bindWheel(ui.workCol); bindWheel(ui.totalCol);
+    ui.start.addEventListener('click', startCircuit);
     ui.pause.addEventListener('click', function () { run.state === 'paused' ? resumeSession() : pauseSession(); });
     var stopArm = 0;
     ui.stop.addEventListener('click', function () {
@@ -2128,14 +2253,10 @@
       stopArm = setTimeout(function () { ui.stop.classList.remove('confirm'); ui.stop.textContent = 'Stop'; }, 3000);
     });
     $('btn-again').addEventListener('click', function () {
-      var againWorkout = run.mode === 'workout' && run.steps && run.steps.length;
       run.state = 'idle';
-      if (againWorkout) startWorkout(true);
-      else startSession();
+      startCircuit();
     });
     $('btn-back').addEventListener('click', function () { run.state = 'done'; stopSession(); });
-    ui.workoutText.addEventListener('input', onWorkoutInput);
-    ui.workoutStart.addEventListener('click', function () { startWorkout(false); });
 
     window.addEventListener('resize', function () { if (!ui.setup.hidden) renderWheels(); });
     renderSetup();
@@ -2208,6 +2329,10 @@
       return { htmlPlays: htmlPlayCount, sessionSet: lastSessionType, ctx: ctx ? ctx.state : '' };
     },
     settings: function () { return JSON.parse(JSON.stringify(settings)); },
+    progress: function () {
+      return { sessions: loadProgress(), line: progressionLine(circuitWorkSec()), workSec: circuitWorkSec(), restSec: CIRCUIT_REST_S, minutes: Math.round(settings.total / 60), totalSec: settings.total };
+    },
+    circuitPlan: function (workSec, totalSec) { return circuitPlan(workSec, totalSec); },
     parseWorkout: parseWorkout,
     workoutCues: function () {
       return (run.cues || []).map(function (c) {
